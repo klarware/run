@@ -26,21 +26,21 @@ impl FrecencyStore {
 
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(store) => store,
+                Err(e) => {
+                    crate::diag::error(&format!("frecency.json parse error: {e}"));
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let body =
             serde_json::to_string_pretty(self).map_err(|e| CoreError::Serde(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::fs_util::atomic_write(path, body.as_bytes(), true)
     }
 
     pub fn record_launch(&mut self, id: &str) {
@@ -80,7 +80,7 @@ impl FrecencyStore {
     }
 }
 
-fn now_unix() -> u64 {
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

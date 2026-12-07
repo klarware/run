@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{IndexedDir, RunConfig};
 use crate::entry::{EntryKind, IndexEntry, SearchResult};
 use crate::error::CoreError;
-use crate::frecency::FrecencyStore;
-use crate::fuzzy::fuzzy_score_path;
+use crate::frecency::{FrecencyStore, now_unix};
+use crate::fuzzy::PreparedQuery;
 
 const MAX_FILES_TOTAL: usize = 100_000;
 
@@ -29,20 +29,20 @@ impl SearchIndex {
 
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    crate::diag::error(&format!("index.json parse error: {e}"));
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string(self).map_err(|e| CoreError::Serde(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::fs_util::atomic_write(path, body.as_bytes(), true)
     }
 
     /// Build a fresh index from OS applications + user's opted-in directories.
@@ -69,64 +69,76 @@ impl SearchIndex {
     }
 
     /// Fuzzy search across all indexed apps, files, and directories with frecency boost.
+    ///
+    /// Pre-normalizes query tokens once, hoists `now_unix()`, reuses scratch buffers across
+    /// all entries, and clones only the final top `limit` results.
     pub fn search(&self, query: &str, frecency: &FrecencyStore, limit: usize) -> Vec<SearchResult> {
-        let trimmed = query.trim();
-        let mut scored: Vec<SearchResult> = Vec::new();
+        if limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let now = now_unix();
+        let prepared = PreparedQuery::new(query);
+        let mut scored: Vec<(i64, usize)> = Vec::new();
 
-        if trimmed.is_empty() {
-            // Empty query: show top frecent items first, then apps alphabetically.
-            for entry in &self.entries {
-                let f = frecency.bonus(&entry.id);
+        if prepared.is_empty() {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                let f = frecency.bonus_at(&entry.id, now);
                 if f > 0 || entry.kind == EntryKind::App {
                     let kind_bias = if entry.kind == EntryKind::App { 20 } else { 0 };
-                    scored.push(SearchResult {
-                        entry: entry.clone(),
-                        score: f * 4 + kind_bias,
-                    });
+                    scored.push((f * 4 + kind_bias, idx));
                 }
             }
-            scored.sort_by(|a, b| {
-                b.score.cmp(&a.score).then_with(|| {
-                    a.entry
-                        .name
-                        .to_lowercase()
-                        .cmp(&b.entry.name.to_lowercase())
-                })
-            });
-            scored.truncate(limit);
-            return scored;
+        } else {
+            let mut nc = Vec::with_capacity(64);
+            let mut nl = Vec::with_capacity(64);
+            let mut pc = Vec::with_capacity(128);
+            let mut pl = Vec::with_capacity(128);
+            for (idx, entry) in self.entries.iter().enumerate() {
+                let full_path = entry.target.to_string_lossy();
+                let Some(base) = prepared.score_path_with_scratch(
+                    &entry.name,
+                    &full_path,
+                    &mut nc,
+                    &mut nl,
+                    &mut pc,
+                    &mut pl,
+                ) else {
+                    continue;
+                };
+                let kind_bias = match entry.kind {
+                    EntryKind::App => 35,
+                    EntryKind::Directory => 5,
+                    EntryKind::File => 0,
+                };
+                let total = base + kind_bias + frecency.bonus_at(&entry.id, now);
+                scored.push((total, idx));
+            }
         }
 
-        for entry in &self.entries {
-            let full_path = entry.target.to_string_lossy();
-            let Some(base) = fuzzy_score_path(trimmed, &entry.name, &full_path) else {
-                continue;
-            };
-            let kind_bias = match entry.kind {
-                EntryKind::App => 35,
-                EntryKind::Directory => 5,
-                EntryKind::File => 0,
-            };
-            let total = base + kind_bias + frecency.bonus(&entry.id);
-            scored.push(SearchResult {
-                entry: entry.clone(),
-                score: total,
-            });
-        }
-
-        scored.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.entry.name.len().cmp(&b.entry.name.len()))
+        let cmp = |a: &(i64, usize), b: &(i64, usize)| {
+            b.0.cmp(&a.0)
                 .then_with(|| {
-                    a.entry
+                    self.entries[a.1]
                         .name
-                        .to_lowercase()
-                        .cmp(&b.entry.name.to_lowercase())
+                        .len()
+                        .cmp(&self.entries[b.1].name.len())
                 })
-        });
-        scored.truncate(limit);
+                .then_with(|| self.entries[a.1].name.cmp(&self.entries[b.1].name))
+        };
+
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_by(cmp);
+
         scored
+            .into_iter()
+            .map(|(score, idx)| SearchResult {
+                entry: self.entries[idx].clone(),
+                score,
+            })
+            .collect()
     }
 }
 

@@ -2,7 +2,7 @@
 //! and instant `klar-run` popup clients.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,14 +35,8 @@ impl DaemonEndpoint {
         let Some(path) = Self::default_path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string(self).map_err(|e| CoreError::Serde(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::fs_util::atomic_write(&path, body.as_bytes(), true)
     }
 
     pub fn remove() {
@@ -102,7 +96,7 @@ pub fn call_endpoint(ep: &DaemonEndpoint, req: RpcRequest) -> Result<RpcResponse
         .map_err(|e| CoreError::Rpc(e.to_string()))?;
     let _ = stream.flush();
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(4 * 1024 * 1024);
     let mut resp_line = String::new();
     reader
         .read_line(&mut resp_line)

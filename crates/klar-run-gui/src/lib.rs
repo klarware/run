@@ -53,12 +53,13 @@ enum Message {
     },
     IndexRebuilt {
         index: SearchIndex,
+        via_daemon: bool,
     },
+    LocalIndexLoaded(SearchIndex),
     IconsLoaded(Vec<(PathBuf, Option<IconBitmap>)>),
     SelectNext,
     SelectPrev,
     LaunchSelected,
-    RevealSelected,
     CopySelectedPath,
     LaunchAt(usize),
     ResultsScrolled(scrollable::Viewport),
@@ -83,6 +84,7 @@ struct GuiApp {
     index_path: Option<PathBuf>,
     frecency_path: Option<PathBuf>,
     local_index: SearchIndex,
+    local_index_loaded: bool,
     frecency: FrecencyStore,
     launcher: Arc<dyn Launcher>,
     query: String,
@@ -114,38 +116,28 @@ impl GuiApp {
             .as_deref()
             .map(RunConfig::load_or_default)
             .unwrap_or_default();
-        let local_index = index_path
-            .as_deref()
-            .map(SearchIndex::load_or_default)
-            .unwrap_or_default();
         let frecency = frecency_path
             .as_deref()
             .map(FrecencyStore::load_or_default)
             .unwrap_or_default();
 
+        // Defer loading local index.json until needed (if daemon isn't running) so
+        // daemon-backed popups open with zero disk-parse latency.
         let mut app = Self::from_parts(
             cfg,
             config,
             config_path,
             index_path,
             frecency_path,
-            local_index,
+            SearchIndex::default(),
             frecency,
             Arc::new(OsLauncher),
         );
+        app.local_index_loaded = false;
 
         let focus_task = text_input::focus(app.search_input_id.clone());
         let query_task = app.dispatch_query();
-        let icons_task = app.request_missing_icons();
-        let reindex_task = if app.local_index.is_empty() {
-            app.spawn_local_reindex()
-        } else {
-            Task::none()
-        };
-        (
-            app,
-            Task::batch([focus_task, query_task, icons_task, reindex_task]),
-        )
+        (app, Task::batch([focus_task, query_task]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -168,6 +160,7 @@ impl GuiApp {
             index_path,
             frecency_path,
             local_index,
+            local_index_loaded: true,
             frecency,
             launcher,
             query,
@@ -241,9 +234,10 @@ impl GuiApp {
         if missing.is_empty() {
             return Task::none();
         }
+        let fallback_paths = missing.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     missing
                         .into_iter()
                         .map(|p| {
@@ -253,9 +247,27 @@ impl GuiApp {
                         .collect()
                 })
                 .await
-                .unwrap_or_default()
+                {
+                    Ok(v) => v,
+                    Err(_) => fallback_paths.into_iter().map(|p| (p, None)).collect(),
+                }
             },
             Message::IconsLoaded,
+        )
+    }
+
+    fn spawn_load_local_index(&mut self) -> Task<Message> {
+        self.local_index_loaded = true;
+        let Some(index_path) = self.index_path.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || SearchIndex::load_or_default(&index_path))
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::LocalIndexLoaded,
         )
     }
 
@@ -308,21 +320,25 @@ impl GuiApp {
         self.status_msg = "Indexing apps & folders...".to_owned();
         let cfg = self.config.clone();
         let index_path = self.index_path.clone();
+        let prefer_daemon = self.via_daemon;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    // Ask running daemon to reindex too if present.
-                    let _ = call_daemon(RpcRequest::Reindex);
+                    // When daemon is active, delegate reindexing exclusively to it to avoid
+                    // split-brain concurrent writes to index.json.
+                    if prefer_daemon && call_daemon(RpcRequest::Reindex).is_ok() {
+                        return (SearchIndex::default(), true);
+                    }
                     let index = SearchIndex::build(&cfg);
                     if let Some(ref p) = index_path {
                         let _ = index.save(p);
                     }
-                    index
+                    (index, false)
                 })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_else(|_| (SearchIndex::default(), false))
             },
-            |index| Message::IndexRebuilt { index },
+            |(index, via_daemon)| Message::IndexRebuilt { index, via_daemon },
         )
     }
 
@@ -345,11 +361,11 @@ impl GuiApp {
         }
         let id = item.entry.id.clone();
         self.frecency.record_launch(&id);
-        if let Some(ref p) = self.frecency_path {
-            let _ = self.frecency.save(p);
-        }
+        // Avoid split-brain writes: let the daemon own frecency.json when connected.
         if self.via_daemon {
             let _ = call_daemon(RpcRequest::RecordLaunch { id });
+        } else if let Some(ref p) = self.frecency_path {
+            let _ = self.frecency.save(p);
         }
         fast_exit()
     }
@@ -387,21 +403,43 @@ impl GuiApp {
                         self.selected = 0;
                     }
                 } else {
+                    let was_daemon = self.via_daemon;
                     self.via_daemon = false;
-                    self.indexed_count = self.local_index.len();
-                    self.results = self.local_index.search(
-                        &self.query,
-                        &self.frecency,
-                        self.config.max_results,
-                    );
-                    if self.selected >= self.results.len() {
-                        self.selected = 0;
+                    if !self.local_index_loaded {
+                        return self.spawn_load_local_index();
+                    }
+                    if was_daemon || self.results.is_empty() {
+                        self.indexed_count = self.local_index.len();
+                        self.results = self.local_index.search(
+                            &self.query,
+                            &self.frecency,
+                            self.config.max_results,
+                        );
+                        if self.selected >= self.results.len() {
+                            self.selected = 0;
+                        }
                     }
                 }
                 return self.request_missing_icons();
             }
-            Message::IndexRebuilt { index } => {
+            Message::LocalIndexLoaded(index) => {
+                if index.is_empty() && !self.reindexing {
+                    return self.spawn_local_reindex();
+                }
+                self.indexed_count = index.len();
+                self.local_index = index;
+                self.results =
+                    self.local_index
+                        .search(&self.query, &self.frecency, self.config.max_results);
+                self.selected = 0;
+                return self.request_missing_icons();
+            }
+            Message::IndexRebuilt { index, via_daemon } => {
                 self.reindexing = false;
+                if via_daemon {
+                    self.status_msg = "Daemon reindex triggered".to_owned();
+                    return self.dispatch_query();
+                }
                 self.indexed_count = index.len();
                 self.local_index = index;
                 self.results =
@@ -414,6 +452,9 @@ impl GuiApp {
             Message::IconsLoaded(loaded) => {
                 for (path, bitmap) in loaded {
                     self.icons_in_flight.remove(&path);
+                    if self.icon_cache.len() >= 256 {
+                        self.icon_cache.clear();
+                    }
                     let handle =
                         bitmap.map(|b| iced_image::Handle::from_rgba(b.width, b.height, b.rgba));
                     self.icon_cache.insert(path, handle);
@@ -440,9 +481,6 @@ impl GuiApp {
                     return self.reveal_index(self.selected);
                 }
                 return self.launch_index(self.selected);
-            }
-            Message::RevealSelected => {
-                return self.reveal_index(self.selected);
             }
             Message::CopySelectedPath => {
                 if let Some(item) = self.results.get(self.selected) {
@@ -550,9 +588,6 @@ impl GuiApp {
                     return self.update(Message::ExitApp);
                 }
                 if !self.show_settings {
-                    if cmd && matches!(key, Key::Named(Named::Enter)) {
-                        return self.update(Message::RevealSelected);
-                    }
                     if cmd && modifiers.shift() && is_char('c') {
                         return self.update(Message::CopySelectedPath);
                     }
@@ -758,9 +793,15 @@ impl GuiApp {
             let name_el = highlighted_name(&self.query, &item.entry.name, is_sel);
             let row_content = row![
                 leading,
-                column![name_el, text(&item.entry.subtitle).size(11).color(FG_MUTED),]
-                    .spacing(1)
-                    .width(Length::Fill),
+                column![
+                    name_el,
+                    text(&item.entry.subtitle)
+                        .size(11)
+                        .color(FG_MUTED)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
                 kind_pill,
             ]
             .spacing(10)
@@ -876,7 +917,11 @@ impl GuiApp {
 fn highlighted_name<'a>(query: &str, name: &str, is_selected: bool) -> Element<'a, Message> {
     let indices = fuzzy_match_indices(query, name);
     if indices.is_empty() {
-        return text(name.to_owned()).size(14).color(FG_TEXT).into();
+        return text(name.to_owned())
+            .size(14)
+            .color(FG_TEXT)
+            .wrapping(text::Wrapping::None)
+            .into();
     }
     let hit_set: HashSet<usize> = indices.into_iter().collect();
     let accent = if is_selected { FG_MATCH_SEL } else { FG_MATCH };
@@ -897,7 +942,10 @@ fn highlighted_name<'a>(query: &str, name: &str, is_selected: bool) -> Element<'
         let color = if run_is_hit { accent } else { FG_TEXT };
         spans.push(span(run).color(color));
     }
-    rich_text(spans).size(14).into()
+    rich_text(spans)
+        .size(14)
+        .wrapping(text::Wrapping::None)
+        .into()
 }
 
 fn action_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<'a, Message> {

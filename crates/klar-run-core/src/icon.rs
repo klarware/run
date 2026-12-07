@@ -81,6 +81,7 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize, IPersistFile, STGM_READ,
     };
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::Win32::UI::Shell::{
         ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
         SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_ICONONLY, ShellLink,
@@ -144,13 +145,23 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
             let persist: IPersistFile = link.cast().ok()?;
             persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
 
-            // 1. Explicit IconLocation (custom .ico or .dll/.exe with index)
+            // 1. Explicit IconLocation (custom .ico or .dll/.exe with index, expanding %ENV%)
             let mut icon_buf = [0u16; 1024];
             let mut icon_idx: i32 = 0;
             if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() && icon_buf[0] != 0 {
+                icon_buf[1023] = 0;
+                let mut expanded = [0u16; 1024];
+                let exp_len =
+                    ExpandEnvironmentStringsW(PCWSTR(icon_buf.as_ptr()), Some(&mut expanded));
+                let icon_ptr = if exp_len > 0 && (exp_len as usize) <= expanded.len() {
+                    expanded[1023] = 0;
+                    &expanded[..]
+                } else {
+                    &icon_buf[..]
+                };
                 let mut large = HICON::default();
                 let count = ExtractIconExW(
-                    PCWSTR(icon_buf.as_ptr()),
+                    PCWSTR(icon_ptr.as_ptr()),
                     icon_idx,
                     Some(&mut large),
                     None,
@@ -159,7 +170,7 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
                 if count > 0 && !large.is_invalid() {
                     return Some(large);
                 }
-                if let Some(h) = sh_get_icon(&icon_buf) {
+                if let Some(h) = sh_get_icon(icon_ptr) {
                     return Some(h);
                 }
             }
@@ -167,11 +178,11 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
             // 2. Target path (e.g. .exe) — querying the target avoids the .lnk overlay
             let mut target_buf = [0u16; 1024];
             let mut find_data = WIN32_FIND_DATAW::default();
-            if link.GetPath(&mut target_buf, &mut find_data, 0).is_ok()
-                && target_buf[0] != 0
-                && let Some(h) = sh_get_icon(&target_buf)
-            {
-                return Some(h);
+            if link.GetPath(&mut target_buf, &mut find_data, 0).is_ok() && target_buf[0] != 0 {
+                target_buf[1023] = 0;
+                if let Some(h) = sh_get_icon(&target_buf) {
+                    return Some(h);
+                }
             }
             None
         }

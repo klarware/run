@@ -107,20 +107,20 @@ impl RunConfig {
 
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match toml::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    crate::diag::error(&format!("config.toml parse error: {e}"));
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let body = toml::to_string_pretty(self).map_err(|e| CoreError::Config(e.to_string()))?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::fs_util::atomic_write(path, body.as_bytes(), false)
     }
 
     pub fn add_dir(&mut self, path: PathBuf, max_depth: usize) -> bool {

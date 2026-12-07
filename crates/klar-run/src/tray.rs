@@ -52,6 +52,7 @@ pub fn run_tray_and_hotkey(
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU32;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -63,9 +64,10 @@ pub fn run_tray_and_hotkey(
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-        WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -77,6 +79,7 @@ pub fn run_tray_and_hotkey(
     const ID_QUIT: usize = 1004;
 
     static STATE: OnceLock<(TrayCallbacks, Arc<AtomicBool>)> = OnceLock::new();
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     let _ = STATE.set((callbacks, shutdown));
 
     fn wide(s: &str) -> Vec<u16> {
@@ -138,6 +141,8 @@ pub fn run_tray_and_hotkey(
                             hwnd,
                             None,
                         );
+                        // KB135788: ensures menu dismisses cleanly when clicking outside
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                         let _ = DestroyMenu(menu);
                     }
                     LRESULT(0)
@@ -165,7 +170,29 @@ pub fn run_tray_and_hotkey(
                     PostQuitMessage(0);
                     LRESULT(0)
                 }
-                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                _ => {
+                    let tb = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+                    if tb != 0 && msg == tb {
+                        if let Ok(hinst) = GetModuleHandleW(None) {
+                            let hinst: HINSTANCE = hinst.into();
+                            let icon = LoadIconW(hinst, PCWSTR(std::ptr::without_provenance(1)))
+                                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                                .unwrap_or_default();
+                            let nid = NOTIFYICONDATAW {
+                                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                                hWnd: hwnd,
+                                uID: 1,
+                                uFlags: NIF_MESSAGE | NIF_ICON,
+                                uCallbackMessage: WM_TRAY,
+                                hIcon: icon,
+                                ..Default::default()
+                            };
+                            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                        }
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
             }
         }
     }
@@ -235,8 +262,18 @@ pub fn run_tray_and_hotkey(
         };
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
+        let tb_name = wide("TaskbarCreated");
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())),
+            Ordering::Relaxed,
+        );
+
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
