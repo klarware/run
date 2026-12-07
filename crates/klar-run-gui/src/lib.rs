@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::image as iced_image;
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, row, scrollable, text, text_input,
 };
@@ -10,8 +12,8 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme, window,
 };
 use klar_run_core::{
-    EntryKind, FrecencyStore, Launcher, OsLauncher, RpcRequest, RpcResponse, RunConfig,
-    SearchIndex, SearchResult, call_daemon,
+    EntryKind, FrecencyStore, IconBitmap, Launcher, OsLauncher, RpcRequest, RpcResponse, RunConfig,
+    SearchIndex, SearchResult, call_daemon, extract_os_icon,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-run-64.rgba");
@@ -45,6 +47,7 @@ enum Message {
     IndexRebuilt {
         index: SearchIndex,
     },
+    IconsLoaded(Vec<(PathBuf, Option<IconBitmap>)>),
     SelectNext,
     SelectPrev,
     LaunchSelected,
@@ -80,6 +83,8 @@ struct GuiApp {
     show_settings: bool,
     status_msg: String,
     search_input_id: text_input::Id,
+    icon_cache: HashMap<PathBuf, Option<iced_image::Handle>>,
+    icons_in_flight: HashSet<PathBuf>,
 }
 
 impl GuiApp {
@@ -114,12 +119,16 @@ impl GuiApp {
 
         let focus_task = text_input::focus(app.search_input_id.clone());
         let query_task = app.dispatch_query();
+        let icons_task = app.request_missing_icons();
         let reindex_task = if app.local_index.is_empty() {
             app.spawn_local_reindex()
         } else {
             Task::none()
         };
-        (app, Task::batch([focus_task, query_task, reindex_task]))
+        (
+            app,
+            Task::batch([focus_task, query_task, icons_task, reindex_task]),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -154,7 +163,38 @@ impl GuiApp {
             show_settings: false,
             status_msg: String::new(),
             search_input_id: text_input::Id::unique(),
+            icon_cache: HashMap::new(),
+            icons_in_flight: HashSet::new(),
         }
+    }
+
+    fn request_missing_icons(&mut self) -> Task<Message> {
+        let mut missing = Vec::new();
+        for item in &self.results {
+            let p = &item.entry.target;
+            if !self.icon_cache.contains_key(p) && self.icons_in_flight.insert(p.clone()) {
+                missing.push(p.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    missing
+                        .into_iter()
+                        .map(|p| {
+                            let icon = extract_os_icon(&p);
+                            (p, icon)
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::IconsLoaded,
+        )
     }
 
     fn dispatch_query(&mut self) -> Task<Message> {
@@ -261,7 +301,9 @@ impl GuiApp {
             Message::QueryChanged(s) => {
                 self.query = s;
                 self.selected = 0;
-                return self.dispatch_query();
+                let q_task = self.dispatch_query();
+                let icon_task = self.request_missing_icons();
+                return Task::batch([q_task, icon_task]);
             }
             Message::QueryResults {
                 req_id,
@@ -291,6 +333,7 @@ impl GuiApp {
                         self.selected = 0;
                     }
                 }
+                return self.request_missing_icons();
             }
             Message::IndexRebuilt { index } => {
                 self.reindexing = false;
@@ -301,6 +344,15 @@ impl GuiApp {
                         .search(&self.query, &self.frecency, self.config.max_results);
                 self.selected = 0;
                 self.status_msg = format!("Indexed {} items", self.indexed_count);
+                return self.request_missing_icons();
+            }
+            Message::IconsLoaded(loaded) => {
+                for (path, bitmap) in loaded {
+                    self.icons_in_flight.remove(&path);
+                    let handle =
+                        bitmap.map(|b| iced_image::Handle::from_rgba(b.width, b.height, b.rgba));
+                    self.icon_cache.insert(path, handle);
+                }
             }
             Message::SelectNext => {
                 if !self.results.is_empty() {
@@ -553,25 +605,56 @@ impl GuiApp {
                 EntryKind::File => BADGE_FILE,
                 EntryKind::Directory => BADGE_DIR,
             };
-            let badge = container(text(item.entry.kind.badge()).size(10).color(FG_TEXT))
+            let leading: Element<'_, Message> =
+                if let Some(Some(handle)) = self.icon_cache.get(&item.entry.target) {
+                    container(
+                        iced_image::Image::new(handle.clone())
+                            .width(Length::Fixed(26.0))
+                            .height(Length::Fixed(26.0)),
+                    )
+                    .width(Length::Fixed(30.0))
+                    .height(Length::Fixed(30.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    container(text(item.entry.kind.badge()).size(9).color(FG_TEXT))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(26.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_theme| container::Style {
+                            background: Some(Background::Color(badge_color)),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        })
+                        .into()
+                };
+
+            let kind_pill = container(text(item.entry.kind.badge()).size(9).color(FG_MUTED))
                 .padding([2, 6])
-                .style(move |_theme| container::Style {
-                    background: Some(Background::Color(badge_color)),
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_INPUT)),
                     border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
                         radius: 3.0.into(),
-                        ..Border::default()
                     },
                     ..container::Style::default()
                 });
 
             let row_content = row![
-                badge,
+                leading,
                 column![
                     text(&item.entry.name).size(14).color(FG_TEXT),
                     text(&item.entry.subtitle).size(11).color(FG_MUTED),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
+                kind_pill,
             ]
             .spacing(10)
             .align_y(Alignment::Center);
