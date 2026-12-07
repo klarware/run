@@ -8,6 +8,11 @@ use crate::error::CoreError;
 
 pub trait Launcher: Send + Sync {
     fn launch(&self, entry: &IndexEntry) -> Result<(), CoreError>;
+
+    fn open_containing_folder(&self, entry: &IndexEntry) -> Result<(), CoreError> {
+        let _ = entry;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -17,6 +22,49 @@ impl Launcher for OsLauncher {
     fn launch(&self, entry: &IndexEntry) -> Result<(), CoreError> {
         launch_target(&entry.target, entry.kind)
     }
+
+    fn open_containing_folder(&self, entry: &IndexEntry) -> Result<(), CoreError> {
+        reveal_target(&entry.target, entry.kind)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_target(target: &Path, kind: EntryKind) -> Result<(), CoreError> {
+    let target_str = target.to_string_lossy();
+    if target_str.starts_with("shell:") {
+        return Err(CoreError::Launch(
+            "Windows Store apps do not have a browsable folder".to_owned(),
+        ));
+    }
+    let mut cmd = Command::new("explorer.exe");
+    if kind == EntryKind::Directory {
+        cmd.arg(target);
+    } else {
+        cmd.arg(format!("/select,{}", target.display()));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CoreError::Launch(format!("failed to reveal {}: {e}", target.display())))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reveal_target(target: &Path, kind: EntryKind) -> Result<(), CoreError> {
+    let folder = if kind == EntryKind::Directory {
+        target
+    } else {
+        target.parent().unwrap_or(target)
+    };
+    Command::new("xdg-open")
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CoreError::Launch(format!("failed to reveal {}: {e}", folder.display())))?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]

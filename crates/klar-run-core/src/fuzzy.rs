@@ -58,6 +58,57 @@ pub fn fuzzy_score_path(query: &str, basename: &str, full_path: &str) -> Option<
     Some(total)
 }
 
+/// Return sorted, deduplicated character indices in `basename` matched by `query` tokens,
+/// for highlighting matched characters in the UI.
+pub fn fuzzy_match_indices(query: &str, basename: &str) -> Vec<usize> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || basename.is_empty() {
+        return Vec::new();
+    }
+    let cand_lower: Vec<char> = basename.chars().map(norm_char).collect();
+    let mut matched = vec![false; cand_lower.len()];
+
+    for token in trimmed.split_whitespace() {
+        let q_lower: Vec<char> = token.chars().map(norm_char).collect();
+        if q_lower.is_empty() || q_lower.len() > cand_lower.len() {
+            continue;
+        }
+        // Prefer exact substring match for cleanest visual highlighting
+        if let Some(pos) = cand_lower
+            .windows(q_lower.len())
+            .position(|w| w == q_lower.as_slice())
+        {
+            for slot in &mut matched[pos..pos + q_lower.len()] {
+                *slot = true;
+            }
+            continue;
+        }
+        // Otherwise collect greedy subsequence positions if the whole token matches
+        let mut qi = 0;
+        let mut positions = Vec::with_capacity(q_lower.len());
+        for (ci, &ch) in cand_lower.iter().enumerate() {
+            if ch == q_lower[qi] {
+                positions.push(ci);
+                qi += 1;
+                if qi == q_lower.len() {
+                    break;
+                }
+            }
+        }
+        if qi == q_lower.len() {
+            for pos in positions {
+                matched[pos] = true;
+            }
+        }
+    }
+
+    matched
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, hit)| hit.then_some(i))
+        .collect()
+}
+
 fn norm_char(c: char) -> char {
     if c == '\\' {
         '/'
@@ -185,5 +236,15 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn fuzzy_match_indices_finds_exact_and_subsequence_positions() {
+        assert_eq!(
+            fuzzy_match_indices("tax", "2026_Tax_Return.pdf"),
+            vec![5, 6, 7]
+        );
+        assert_eq!(fuzzy_match_indices("ffx", "Firefox"), vec![0, 4, 6]);
+        assert!(fuzzy_match_indices("xyz", "Firefox").is_empty());
     }
 }

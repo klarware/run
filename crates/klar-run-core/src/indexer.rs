@@ -169,7 +169,80 @@ fn discover_windows_start_menu() -> Vec<IndexEntry> {
     for root in roots {
         collect_start_menu_dir(&root, 0, &mut seen, &mut out);
     }
+    collect_windows_apps_folder(&mut seen, &mut out);
     out
+}
+
+/// Enumerate Windows Store / UWP & built-in system apps from `shell:AppsFolder`
+/// (Settings, Calculator, Windows Terminal, Store apps, etc.) via COM `IShellItem`.
+#[cfg(target_os = "windows")]
+fn collect_windows_apps_folder(seen: &mut HashSet<String>, out: &mut Vec<IndexEntry>) {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
+        SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    };
+
+    // SAFETY: Standard Win32 COM enumeration of FOLDERID_AppsFolder with proper CoTaskMemFree.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+
+        let _ = (|| -> windows::core::Result<()> {
+            let folder: IShellItem =
+                SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+            let enumerator: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            let mut items = [None; 1];
+            loop {
+                let mut fetched = 0u32;
+                let ok = enumerator.Next(&mut items, Some(&mut fetched));
+                if ok.is_err() || fetched == 0 {
+                    break;
+                }
+                let Some(item) = items[0].take() else {
+                    break;
+                };
+                let name_pw = match item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                let name = name_pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(name_pw.0.cast()));
+
+                let parse_pw = match item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                let aumid = parse_pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(parse_pw.0.cast()));
+
+                let name = name.trim();
+                let aumid = aumid.trim();
+                if name.is_empty() || aumid.is_empty() {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("uninstall") || !seen.insert(lower) {
+                    continue;
+                }
+                let target_str = format!("shell:AppsFolder\\{aumid}");
+                out.push(IndexEntry {
+                    id: format!("uwp:{aumid}"),
+                    name: name.to_owned(),
+                    subtitle: "Windows App".to_owned(),
+                    target: PathBuf::from(target_str),
+                    kind: EntryKind::App,
+                });
+            }
+            Ok(())
+        })();
+
+        if need_uninit {
+            CoUninitialize();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

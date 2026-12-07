@@ -71,6 +71,7 @@ pub fn bgra_to_rgba_with_mask_fallback(bgra: &[u8], mask_bgra: Option<&[u8]>) ->
 fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
         DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
@@ -81,8 +82,8 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
         CoUninitialize, IPersistFile, STGM_READ,
     };
     use windows::Win32::UI::Shell::{
-        ExtractIconExW, IShellLinkW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
-        ShellLink,
+        ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_ICONONLY, ShellLink,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
     use windows::core::{ComInterface, PCWSTR};
@@ -176,6 +177,61 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
         }
     }
 
+    unsafe fn hbitmap_to_icon(hbm_color: HBITMAP, hbm_mask: Option<HBITMAP>) -> Option<IconBitmap> {
+        unsafe {
+            if hbm_color.is_invalid() {
+                return None;
+            }
+            let mut bm = BITMAP::default();
+            let sz = GetObjectW(
+                hbm_color,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast::<c_void>()),
+            );
+            if sz == 0
+                || bm.bmWidth <= 0
+                || bm.bmHeight <= 0
+                || bm.bmWidth > 256
+                || bm.bmHeight > 256
+            {
+                return None;
+            }
+            let hdc = CreateCompatibleDC(HDC::default());
+            if hdc.is_invalid() {
+                return None;
+            }
+            let bgra = read_dib_bgra(hdc, hbm_color, bm.bmWidth, bm.bmHeight);
+            let mask = hbm_mask
+                .filter(|m| !m.is_invalid())
+                .and_then(|m| read_dib_bgra(hdc, m, bm.bmWidth, bm.bmHeight));
+            let _ = DeleteDC(hdc);
+
+            let bgra = bgra?;
+            let rgba = bgra_to_rgba_with_mask_fallback(&bgra, mask.as_deref());
+            Some(IconBitmap {
+                width: bm.bmWidth as u32,
+                height: bm.bmHeight as u32,
+                rgba,
+            })
+        }
+    }
+
+    /// Extract a 48x48 icon for `shell:AppsFolder\<AUMID>` Store/UWP apps via `IShellItemImageFactory`.
+    unsafe fn extract_shell_item_icon(wide_parsing_name: &[u16]) -> Option<IconBitmap> {
+        unsafe {
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(PCWSTR(wide_parsing_name.as_ptr()), None).ok()?;
+            let hbm = factory
+                .GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY)
+                .ok()?;
+            let res = hbitmap_to_icon(hbm, None);
+            let _ = DeleteObject(hbm);
+            res
+        }
+    }
+
+    let path_str = path.to_string_lossy();
+    let is_shell_uri = path_str.starts_with("shell:");
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -192,6 +248,9 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
         let need_uninit = hr.is_ok();
 
         let result = (|| -> Option<IconBitmap> {
+            if is_shell_uri {
+                return extract_shell_item_icon(&wide);
+            }
             let hicon = if is_lnk {
                 resolve_lnk_icon(&wide).or_else(|| sh_get_icon(&wide))
             } else {
@@ -205,44 +264,7 @@ fn extract_windows_icon(path: &Path) -> Option<IconBitmap> {
                 return None;
             }
 
-            let bitmap_res = (|| -> Option<IconBitmap> {
-                if info.hbmColor.is_invalid() {
-                    return None;
-                }
-                let mut bm = BITMAP::default();
-                let sz = GetObjectW(
-                    info.hbmColor,
-                    std::mem::size_of::<BITMAP>() as i32,
-                    Some((&mut bm as *mut BITMAP).cast::<c_void>()),
-                );
-                if sz == 0
-                    || bm.bmWidth <= 0
-                    || bm.bmHeight <= 0
-                    || bm.bmWidth > 256
-                    || bm.bmHeight > 256
-                {
-                    return None;
-                }
-                let hdc = CreateCompatibleDC(HDC::default());
-                if hdc.is_invalid() {
-                    return None;
-                }
-                let bgra = read_dib_bgra(hdc, info.hbmColor, bm.bmWidth, bm.bmHeight);
-                let mask = if !info.hbmMask.is_invalid() {
-                    read_dib_bgra(hdc, info.hbmMask, bm.bmWidth, bm.bmHeight)
-                } else {
-                    None
-                };
-                let _ = DeleteDC(hdc);
-
-                let bgra = bgra?;
-                let rgba = bgra_to_rgba_with_mask_fallback(&bgra, mask.as_deref());
-                Some(IconBitmap {
-                    width: bm.bmWidth as u32,
-                    height: bm.bmHeight as u32,
-                    rgba,
-                })
-            })();
+            let bitmap_res = hbitmap_to_icon(info.hbmColor, Some(info.hbmMask));
 
             if !info.hbmColor.is_invalid() {
                 let _ = DeleteObject(info.hbmColor);

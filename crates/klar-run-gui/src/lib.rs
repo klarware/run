@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use iced::clipboard;
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::image as iced_image;
+use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, row, scrollable, text, text_input,
+    button, column, container, horizontal_rule, horizontal_space, rich_text, row, scrollable, span,
+    text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme, window,
 };
 use klar_run_core::{
     EntryKind, FrecencyStore, IconBitmap, Launcher, OsLauncher, RpcRequest, RpcResponse, RunConfig,
-    SearchIndex, SearchResult, call_daemon, extract_os_icon,
+    SearchIndex, SearchResult, call_daemon, extract_os_icon, fuzzy_match_indices,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-run-64.rgba");
@@ -26,6 +30,9 @@ const BG_SELECTED: Color = Color::from_rgb(0.180, 0.357, 0.600); // #2E5B99
 const BORDER_SUBTLE: Color = Color::from_rgb(0.240, 0.251, 0.278); // #3D4047
 const FG_TEXT: Color = Color::from_rgb(0.902, 0.906, 0.918); // #E6E7EA
 const FG_MUTED: Color = Color::from_rgb(0.600, 0.620, 0.667); // #999EAA
+const FG_MATCH: Color = Color::from_rgb(0.420, 0.760, 1.000); // #6BC2FF
+const FG_MATCH_SEL: Color = Color::from_rgb(0.750, 0.920, 1.000); // #BFEAFF
+const ROW_STEP_PX: f32 = 48.0;
 const BADGE_APP: Color = Color::from_rgb(0.220, 0.455, 0.780);
 const BADGE_FILE: Color = Color::from_rgb(0.240, 0.545, 0.435);
 const BADGE_DIR: Color = Color::from_rgb(0.675, 0.486, 0.215);
@@ -51,7 +58,12 @@ enum Message {
     SelectNext,
     SelectPrev,
     LaunchSelected,
+    RevealSelected,
+    CopySelectedPath,
     LaunchAt(usize),
+    ResultsScrolled(scrollable::Viewport),
+    ModifiersChanged(Modifiers),
+    WindowUnfocused,
     ToggleSettings,
     PickFolder,
     FolderPicked(Option<PathBuf>),
@@ -81,8 +93,13 @@ struct GuiApp {
     via_daemon: bool,
     reindexing: bool,
     show_settings: bool,
+    picking_folder: bool,
+    modifiers: Modifiers,
+    launched_at: Instant,
     status_msg: String,
     search_input_id: text_input::Id,
+    results_scroll_id: scrollable::Id,
+    results_viewport: Option<scrollable::Viewport>,
     icon_cache: HashMap<PathBuf, Option<iced_image::Handle>>,
     icons_in_flight: HashSet<PathBuf>,
 }
@@ -161,11 +178,56 @@ impl GuiApp {
             via_daemon: false,
             reindexing: false,
             show_settings: false,
+            picking_folder: false,
+            modifiers: Modifiers::empty(),
+            launched_at: Instant::now(),
             status_msg: String::new(),
             search_input_id: text_input::Id::unique(),
+            results_scroll_id: scrollable::Id::unique(),
+            results_viewport: None,
             icon_cache: HashMap::new(),
             icons_in_flight: HashSet::new(),
         }
+    }
+
+    fn scroll_selected_into_view(&self) -> Task<Message> {
+        let row_top = 6.0 + (self.selected as f32) * ROW_STEP_PX;
+        let row_bottom = row_top + ROW_STEP_PX;
+        let (vis_top, vis_h) = match self.results_viewport {
+            Some(vp) => (vp.absolute_offset().y, vp.bounds().height.max(100.0)),
+            None => (0.0, 340.0),
+        };
+        let vis_bottom = vis_top + vis_h;
+        if row_top < vis_top {
+            scrollable::scroll_to(
+                self.results_scroll_id.clone(),
+                AbsoluteOffset {
+                    x: 0.0,
+                    y: (row_top - 6.0).max(0.0),
+                },
+            )
+        } else if row_bottom > vis_bottom {
+            scrollable::scroll_to(
+                self.results_scroll_id.clone(),
+                AbsoluteOffset {
+                    x: 0.0,
+                    y: (row_bottom - vis_h + 6.0).max(0.0),
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn reveal_index(&mut self, idx: usize) -> Task<Message> {
+        let Some(item) = self.results.get(idx).cloned() else {
+            return Task::none();
+        };
+        if let Err(e) = self.launcher.open_containing_folder(&item.entry) {
+            self.status_msg = format!("{e}");
+            return Task::none();
+        }
+        fast_exit()
     }
 
     fn request_missing_icons(&mut self) -> Task<Message> {
@@ -301,9 +363,12 @@ impl GuiApp {
             Message::QueryChanged(s) => {
                 self.query = s;
                 self.selected = 0;
+                self.results_viewport = None;
                 let q_task = self.dispatch_query();
                 let icon_task = self.request_missing_icons();
-                return Task::batch([q_task, icon_task]);
+                let snap =
+                    scrollable::snap_to(self.results_scroll_id.clone(), RelativeOffset::START);
+                return Task::batch([q_task, icon_task, snap]);
             }
             Message::QueryResults {
                 req_id,
@@ -357,6 +422,7 @@ impl GuiApp {
             Message::SelectNext => {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + 1) % self.results.len();
+                    return self.scroll_selected_into_view();
                 }
             }
             Message::SelectPrev => {
@@ -366,13 +432,42 @@ impl GuiApp {
                     } else {
                         self.selected - 1
                     };
+                    return self.scroll_selected_into_view();
                 }
             }
             Message::LaunchSelected => {
+                if self.modifiers.command() {
+                    return self.reveal_index(self.selected);
+                }
                 return self.launch_index(self.selected);
+            }
+            Message::RevealSelected => {
+                return self.reveal_index(self.selected);
+            }
+            Message::CopySelectedPath => {
+                if let Some(item) = self.results.get(self.selected) {
+                    let path_str = item.entry.target.display().to_string();
+                    self.status_msg = format!("Copied: {path_str}");
+                    return clipboard::write(path_str);
+                }
             }
             Message::LaunchAt(idx) => {
                 return self.launch_index(idx);
+            }
+            Message::ResultsScrolled(vp) => {
+                self.results_viewport = Some(vp);
+            }
+            Message::ModifiersChanged(m) => {
+                self.modifiers = m;
+            }
+            Message::WindowUnfocused => {
+                self.modifiers = Modifiers::empty();
+                if !self.picking_folder
+                    && !self.show_settings
+                    && self.launched_at.elapsed() >= Duration::from_millis(250)
+                {
+                    return fast_exit();
+                }
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
@@ -381,6 +476,7 @@ impl GuiApp {
                 }
             }
             Message::PickFolder => {
+                self.picking_folder = true;
                 return Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()
@@ -392,12 +488,15 @@ impl GuiApp {
                 );
             }
             Message::FolderPicked(Some(dir)) => {
+                self.picking_folder = false;
                 if self.config.add_dir(dir, 6) {
                     self.save_config();
                     return self.spawn_local_reindex();
                 }
             }
-            Message::FolderPicked(None) => {}
+            Message::FolderPicked(None) => {
+                self.picking_folder = false;
+            }
             Message::RemoveFolder(dir) => {
                 if self.config.remove_dir(&dir) {
                     self.save_config();
@@ -451,6 +550,12 @@ impl GuiApp {
                     return self.update(Message::ExitApp);
                 }
                 if !self.show_settings {
+                    if cmd && matches!(key, Key::Named(Named::Enter)) {
+                        return self.update(Message::RevealSelected);
+                    }
+                    if cmd && modifiers.shift() && is_char('c') {
+                        return self.update(Message::CopySelectedPath);
+                    }
                     if matches!(key, Key::Named(Named::ArrowDown))
                         || (matches!(key, Key::Named(Named::Tab)) && !modifiers.shift())
                         || (cmd && is_char('n'))
@@ -482,6 +587,10 @@ impl GuiApp {
                 modified_key,
                 modifiers,
             }),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                Some(Message::ModifiersChanged(m))
+            }
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
@@ -534,7 +643,7 @@ impl GuiApp {
             self.status_msg.clone()
         } else {
             format!(
-                "{} indexed ({mode_tag})  |  Enter: Open  |  Esc: Close  |  Ctrl+,: Folders",
+                "{} indexed ({mode_tag})  |  Enter: Open  |  Ctrl+Enter: Folder  |  Ctrl+Shift+C: Copy",
                 self.indexed_count
             )
         };
@@ -646,14 +755,12 @@ impl GuiApp {
                     ..container::Style::default()
                 });
 
+            let name_el = highlighted_name(&self.query, &item.entry.name, is_sel);
             let row_content = row![
                 leading,
-                column![
-                    text(&item.entry.name).size(14).color(FG_TEXT),
-                    text(&item.entry.subtitle).size(11).color(FG_MUTED),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
+                column![name_el, text(&item.entry.subtitle).size(11).color(FG_MUTED),]
+                    .spacing(1)
+                    .width(Length::Fill),
                 kind_pill,
             ]
             .spacing(10)
@@ -686,6 +793,8 @@ impl GuiApp {
         }
 
         scrollable(column(rows).spacing(2).padding([6, 8]))
+            .id(self.results_scroll_id.clone())
+            .on_scroll(Message::ResultsScrolled)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -762,6 +871,33 @@ impl GuiApp {
             .height(Length::Fill)
             .into()
     }
+}
+
+fn highlighted_name<'a>(query: &str, name: &str, is_selected: bool) -> Element<'a, Message> {
+    let indices = fuzzy_match_indices(query, name);
+    if indices.is_empty() {
+        return text(name.to_owned()).size(14).color(FG_TEXT).into();
+    }
+    let hit_set: HashSet<usize> = indices.into_iter().collect();
+    let accent = if is_selected { FG_MATCH_SEL } else { FG_MATCH };
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_is_hit = false;
+
+    for (i, ch) in name.chars().enumerate() {
+        let is_hit = hit_set.contains(&i);
+        if !run.is_empty() && is_hit != run_is_hit {
+            let color = if run_is_hit { accent } else { FG_TEXT };
+            spans.push(span(std::mem::take(&mut run)).color(color));
+        }
+        run_is_hit = is_hit;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        let color = if run_is_hit { accent } else { FG_TEXT };
+        spans.push(span(run).color(color));
+    }
+    rich_text(spans).size(14).into()
 }
 
 fn action_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<'a, Message> {

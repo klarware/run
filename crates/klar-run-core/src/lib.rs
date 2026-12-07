@@ -13,7 +13,7 @@ pub use config::{IndexedDir, RunConfig};
 pub use entry::{EntryKind, IndexEntry, SearchResult};
 pub use error::CoreError;
 pub use frecency::FrecencyStore;
-pub use fuzzy::{fuzzy_score, fuzzy_score_path};
+pub use fuzzy::{fuzzy_match_indices, fuzzy_score, fuzzy_score_path};
 pub use icon::{IconBitmap, extract_os_icon};
 pub use indexer::{SearchIndex, discover_apps, index_directories};
 pub use launcher::{Launcher, OsLauncher};
