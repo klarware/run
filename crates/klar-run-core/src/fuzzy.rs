@@ -1,5 +1,5 @@
 //! Fast subsequence fuzzy matcher with word-boundary, prefix, consecutive-run,
-//! and multi-token scoring.
+//! multi-token, and basename-preferred path scoring.
 
 /// Compute a fuzzy match score for `query` against `candidate`.
 ///
@@ -15,7 +15,7 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     if cand_chars.is_empty() {
         return None;
     }
-    let cand_lower: Vec<char> = cand_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let cand_lower: Vec<char> = cand_chars.iter().map(|&c| norm_char(c)).collect();
 
     let mut total: i64 = 0;
     for token in trimmed.split_whitespace() {
@@ -27,8 +27,47 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     Some(total)
 }
 
+/// Score `query` against both `basename` (strongly preferred) and `full_path`.
+///
+/// Every whitespace-separated token must match either `basename` or `full_path`.
+/// Tokens matching `basename` earn a strong bonus so filename/app-name hits always
+/// outrank path-only hits, while full path segments remain searchable (including
+/// forward-slash queries against Windows backslash paths).
+pub fn fuzzy_score_path(query: &str, basename: &str, full_path: &str) -> Option<i64> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+
+    let name_chars: Vec<char> = basename.chars().collect();
+    let name_lower: Vec<char> = name_chars.iter().map(|&c| norm_char(c)).collect();
+    let path_chars: Vec<char> = full_path.chars().collect();
+    let path_lower: Vec<char> = path_chars.iter().map(|&c| norm_char(c)).collect();
+
+    let mut total: i64 = 0;
+    for token in trimmed.split_whitespace() {
+        if let Some(s) = score_token(token, &name_chars, &name_lower) {
+            total += s + 120;
+        } else {
+            total += score_token(token, &path_chars, &path_lower)?;
+        }
+    }
+
+    // Slight preference for tighter/shorter basenames.
+    total -= (name_chars.len() as i64).min(80) / 2;
+    Some(total)
+}
+
+fn norm_char(c: char) -> char {
+    if c == '\\' {
+        '/'
+    } else {
+        c.to_ascii_lowercase()
+    }
+}
+
 fn score_token(token: &str, cand_chars: &[char], cand_lower: &[char]) -> Option<i64> {
-    let q_lower: Vec<char> = token.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let q_lower: Vec<char> = token.chars().map(norm_char).collect();
     if q_lower.is_empty() {
         return Some(0);
     }
@@ -117,5 +156,34 @@ mod tests {
         let camel = fuzzy_score("vsc", "VisualStudioCode").unwrap();
         let scattered = fuzzy_score("vsc", "avbxsyc").unwrap();
         assert!(camel > scattered);
+    }
+
+    #[test]
+    fn fuzzy_path_prefers_basename_but_matches_full_path_and_slashes() {
+        let base_hit = fuzzy_score_path("report", "report.pdf", r"C:\Users\me\docs\report.pdf")
+            .expect("basename hit");
+        let path_hit = fuzzy_score_path("report", "notes.txt", r"C:\Users\me\reports\notes.txt")
+            .expect("path hit");
+        assert!(base_hit > path_hit);
+
+        // Multi-token across path + basename
+        assert!(
+            fuzzy_score_path(
+                "downloads tax",
+                "tax_2026.pdf",
+                r"C:\Users\me\Downloads\tax_2026.pdf"
+            )
+            .is_some()
+        );
+
+        // Forward slash query against Windows backslash path
+        assert!(
+            fuzzy_score_path(
+                "downloads/tax",
+                "tax_2026.pdf",
+                r"C:\Users\me\Downloads\tax_2026.pdf"
+            )
+            .is_some()
+        );
     }
 }

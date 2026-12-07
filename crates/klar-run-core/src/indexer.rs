@@ -12,7 +12,7 @@ use crate::config::{IndexedDir, RunConfig};
 use crate::entry::{EntryKind, IndexEntry, SearchResult};
 use crate::error::CoreError;
 use crate::frecency::FrecencyStore;
-use crate::fuzzy::fuzzy_score;
+use crate::fuzzy::fuzzy_score_path;
 
 const MAX_FILES_TOTAL: usize = 100_000;
 
@@ -98,16 +98,8 @@ impl SearchIndex {
         }
 
         for entry in &self.entries {
-            let name_score = fuzzy_score(trimmed, &entry.name);
-            let combined_score = if name_score.is_some() {
-                None
-            } else {
-                // Fallback: match against "<subtitle>/<name>" so queries like "docs tax" work
-                let full = format!("{} {}", entry.subtitle, entry.name);
-                fuzzy_score(trimmed, &full).map(|s| s - 80)
-            };
-
-            let Some(base) = name_score.or(combined_score) else {
+            let full_path = entry.target.to_string_lossy();
+            let Some(base) = fuzzy_score_path(trimmed, &entry.name, &full_path) else {
                 continue;
             };
             let kind_bias = match entry.kind {
