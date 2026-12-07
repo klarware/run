@@ -1,9 +1,37 @@
 //! Pure Win32 system tray icon + global hotkey (`RegisterHotKey`) loop for `klar-run --daemon`.
 
 #[cfg(target_os = "windows")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(target_os = "windows")]
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static PENDING_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+const WM_RELOAD_HOTKEY: u32 = 0x8000 + 2; // WM_APP + 2
+
+/// Ask the running Windows tray loop to re-register a new global hotkey immediately.
+#[cfg(target_os = "windows")]
+pub fn reload_hotkey(new_spec: &str) {
+    let lock = PENDING_HOTKEY.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = lock.lock() {
+        *g = new_spec.to_owned();
+    }
+    let hwnd = TRAY_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        // SAFETY: Posting an application-defined message to our own tray HWND.
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd), WM_RELOAD_HOTKEY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn reload_hotkey(_new_spec: &str) {}
 
 #[cfg(target_os = "windows")]
 pub struct TrayCallbacks {
@@ -51,23 +79,27 @@ pub fn run_tray_and_hotkey(
 ) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
     use std::sync::atomic::AtomicU32;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+        GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput,
+        UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
+        IDI_APPLICATION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadIconW, MF_CHECKED, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetWindowsHookExW, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_SYSKEYDOWN, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -80,7 +112,132 @@ pub fn run_tray_and_hotkey(
 
     static STATE: OnceLock<(TrayCallbacks, Arc<AtomicBool>)> = OnceLock::new();
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static HOOK_MODS: AtomicU32 = AtomicU32::new(0);
+    static HOOK_VK: AtomicU32 = AtomicU32::new(0);
+    static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ACTIVE_HOOK: AtomicIsize = AtomicIsize::new(0);
+    static ACTIVE_REG: AtomicBool = AtomicBool::new(false);
     let _ = STATE.set((callbacks, shutdown));
+
+    unsafe fn install_hotkey(hwnd: HWND, hinst: HINSTANCE, spec: &str) {
+        unsafe {
+            if ACTIVE_REG.swap(false, Ordering::SeqCst) {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            }
+            let old_hook = ACTIVE_HOOK.swap(0, Ordering::SeqCst);
+            if old_hook != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(old_hook));
+                HOOK_VK.store(0, Ordering::Relaxed);
+                HOOK_HWND.store(0, Ordering::Relaxed);
+            }
+
+            let (mods, vk) = parse_hotkey(spec);
+            if RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_ok() {
+                ACTIVE_REG.store(true, Ordering::SeqCst);
+                klar_run_core::diag::info(&format!("registered global hotkey '{spec}'"));
+            } else {
+                HOOK_MODS.store(mods, Ordering::Relaxed);
+                HOOK_VK.store(vk, Ordering::Relaxed);
+                HOOK_HWND.store(hwnd.0, Ordering::Relaxed);
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0) {
+                    Ok(h) => {
+                        ACTIVE_HOOK.store(h.0, Ordering::SeqCst);
+                        klar_run_core::diag::info(&format!(
+                            "registered global hotkey '{spec}' via WH_KEYBOARD_LL fallback"
+                        ));
+                    }
+                    Err(e) => {
+                        klar_run_core::diag::error(&format!(
+                            "failed to register global hotkey '{spec}': {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_win_mask_key() {
+        // Sending an unassigned virtual key (0xFF) while Win is held prevents Explorer
+        // from opening the Start Menu when the user releases the Win key.
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFF),
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFF),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        // SAFETY: Standard Win32 SendInput with a stack-allocated 2-element INPUT array.
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Low-level keyboard hook fallback used only when `RegisterHotKey` fails
+    /// (for example, overriding Windows built-in shortcuts like `Win+E` or `Win+R`).
+    /// Does zero blocking work: posts `WM_HOTKEY` to the daemon window and swallows the key.
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if code == HC_ACTION as i32
+                && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN)
+            {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+                let target_vk = HOOK_VK.load(Ordering::Relaxed);
+                if !injected && target_vk != 0 && kb.vkCode == target_vk {
+                    let want = HOOK_MODS.load(Ordering::Relaxed);
+                    let want_alt = (want & MOD_ALT.0) != 0;
+                    let want_ctrl = (want & MOD_CONTROL.0) != 0;
+                    let want_shift = (want & MOD_SHIFT.0) != 0;
+                    let want_win = (want & MOD_WIN.0) != 0;
+
+                    let alt_down = GetAsyncKeyState(i32::from(VK_MENU.0)) < 0;
+                    let ctrl_down = GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0;
+                    let shift_down = GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0;
+                    let win_down = GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                        || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0;
+
+                    if alt_down == want_alt
+                        && ctrl_down == want_ctrl
+                        && shift_down == want_shift
+                        && win_down == want_win
+                    {
+                        if want_win {
+                            send_win_mask_key();
+                        }
+                        let hwnd = HWND(HOOK_HWND.load(Ordering::Relaxed));
+                        if hwnd.0 != 0 {
+                            let _ = PostMessageW(
+                                hwnd,
+                                WM_HOTKEY,
+                                WPARAM(HOTKEY_ID as usize),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+            CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -166,6 +323,32 @@ pub fn run_tray_and_hotkey(
                     }
                     LRESULT(0)
                 }
+                WM_RELOAD_HOTKEY => {
+                    if let Some(lock) = PENDING_HOTKEY.get()
+                        && let Ok(spec) = lock.lock()
+                        && !spec.is_empty()
+                        && let Ok(hinst) = GetModuleHandleW(None)
+                    {
+                        install_hotkey(hwnd, hinst.into(), &spec);
+                        let mut tip = [0u16; 128];
+                        for (dst, src) in tip
+                            .iter_mut()
+                            .zip(format!("Klar Run ({})", *spec).encode_utf16())
+                        {
+                            *dst = src;
+                        }
+                        let nid = NOTIFYICONDATAW {
+                            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                            hWnd: hwnd,
+                            uID: 1,
+                            uFlags: NIF_TIP,
+                            szTip: tip,
+                            ..Default::default()
+                        };
+                        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
+                    LRESULT(0)
+                }
                 WM_DESTROY => {
                     PostQuitMessage(0);
                     LRESULT(0)
@@ -196,8 +379,6 @@ pub fn run_tray_and_hotkey(
             }
         }
     }
-
-    let (mods, vk) = parse_hotkey(hotkey_spec);
 
     // SAFETY: Standard Win32 hidden message window for Shell_NotifyIconW + RegisterHotKey.
     unsafe {
@@ -232,13 +413,8 @@ pub fn run_tray_and_hotkey(
             return Err("CreateWindowExW failed".to_owned());
         }
 
-        if RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_err() {
-            klar_run_core::diag::error(&format!(
-                "failed to register global hotkey '{hotkey_spec}' (may already be in use)"
-            ));
-        } else {
-            klar_run_core::diag::info(&format!("registered global hotkey '{hotkey_spec}'"));
-        }
+        TRAY_HWND.store(hwnd.0, Ordering::SeqCst);
+        install_hotkey(hwnd, hinst, hotkey_spec);
 
         let icon = LoadIconW(hinst, PCWSTR(std::ptr::without_provenance(1)))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
@@ -278,7 +454,16 @@ pub fn run_tray_and_hotkey(
             DispatchMessageW(&msg);
         }
 
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        TRAY_HWND.store(0, Ordering::SeqCst);
+        if ACTIVE_REG.swap(false, Ordering::SeqCst) {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        }
+        let old_hook = ACTIVE_HOOK.swap(0, Ordering::SeqCst);
+        if old_hook != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old_hook));
+            HOOK_VK.store(0, Ordering::Relaxed);
+            HOOK_HWND.store(0, Ordering::Relaxed);
+        }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(hwnd);
     }

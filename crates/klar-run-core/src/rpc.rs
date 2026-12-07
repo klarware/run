@@ -57,6 +57,7 @@ pub enum RpcRequest {
     Query { text: String, limit: usize },
     RecordLaunch { id: String },
     Reindex,
+    ReloadHotkey { hotkey: String },
     Status,
 }
 

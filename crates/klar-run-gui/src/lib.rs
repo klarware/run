@@ -66,6 +66,10 @@ enum Message {
     ModifiersChanged(Modifiers),
     WindowUnfocused,
     ToggleSettings,
+    HotkeyInputChanged(String),
+    ApplyHotkey,
+    SetHotkeyPreset(String),
+    HotkeyApplied,
     PickFolder,
     FolderPicked(Option<PathBuf>),
     RemoveFolder(PathBuf),
@@ -95,6 +99,7 @@ struct GuiApp {
     via_daemon: bool,
     reindexing: bool,
     show_settings: bool,
+    hotkey_input: String,
     picking_folder: bool,
     modifiers: Modifiers,
     launched_at: Instant,
@@ -154,6 +159,7 @@ impl GuiApp {
         let query = cfg.initial_query.unwrap_or_default();
         let indexed_count = local_index.len();
         let results = local_index.search(&query, &frecency, config.max_results);
+        let hotkey_input = config.hotkey.clone();
         Self {
             config,
             config_path,
@@ -171,6 +177,7 @@ impl GuiApp {
             via_daemon: false,
             reindexing: false,
             show_settings: false,
+            hotkey_input,
             picking_folder: false,
             modifiers: Modifiers::empty(),
             launched_at: Instant::now(),
@@ -509,10 +516,37 @@ impl GuiApp {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
-                if !self.show_settings {
+                if self.show_settings {
+                    self.hotkey_input = self.config.hotkey.clone();
+                } else {
                     return text_input::focus(self.search_input_id.clone());
                 }
             }
+            Message::HotkeyInputChanged(s) => {
+                self.hotkey_input = s;
+            }
+            Message::SetHotkeyPreset(preset) => {
+                self.hotkey_input = preset;
+                return self.update(Message::ApplyHotkey);
+            }
+            Message::ApplyHotkey => {
+                let trimmed = self.hotkey_input.trim().to_owned();
+                if !trimmed.is_empty() {
+                    self.config.hotkey = trimmed.clone();
+                    self.save_config();
+                    self.status_msg = format!("Hotkey set to {trimmed}");
+                    return Task::perform(
+                        async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = call_daemon(RpcRequest::ReloadHotkey { hotkey: trimmed });
+                            })
+                            .await;
+                        },
+                        |()| Message::HotkeyApplied,
+                    );
+                }
+            }
+            Message::HotkeyApplied => {}
             Message::PickFolder => {
                 self.picking_folder = true;
                 return Task::perform(
@@ -647,7 +681,7 @@ impl GuiApp {
                     if self.show_settings {
                         "Back"
                     } else {
-                        "Folders"
+                        "Settings"
                     },
                     if self.show_settings {
                         BG_SELECTED
@@ -843,6 +877,35 @@ impl GuiApp {
 
     fn view_settings(&self) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = vec![
+            text("Global Hotkey").size(13).color(FG_TEXT).into(),
+            row![
+                text_input("e.g. Alt+Space or Win+E", &self.hotkey_input)
+                    .on_input(Message::HotkeyInputChanged)
+                    .on_submit(Message::ApplyHotkey)
+                    .size(12)
+                    .padding([5, 8])
+                    .width(Length::Fixed(180.0)),
+                action_button("Apply", BG_SELECTED, Message::ApplyHotkey),
+                action_button(
+                    "Alt+Space",
+                    BG_INPUT,
+                    Message::SetHotkeyPreset("Alt+Space".to_owned()),
+                ),
+                action_button(
+                    "Win+E",
+                    BG_INPUT,
+                    Message::SetHotkeyPreset("Win+E".to_owned()),
+                ),
+                action_button(
+                    "Ctrl+Space",
+                    BG_INPUT,
+                    Message::SetHotkeyPreset("Ctrl+Space".to_owned()),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            horizontal_rule(1).into(),
             row![
                 text("Indexed Folders (opt-in fuzzy file search)")
                     .size(13)

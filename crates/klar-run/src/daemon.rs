@@ -301,6 +301,19 @@ fn handle_client(mut stream: TcpStream, state: &DaemonState, frec_path: Option<&
                         indexed_count: count,
                     }
                 }
+                RpcRequest::ReloadHotkey { hotkey } => {
+                    let trimmed = hotkey.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut cfg) = state.config.write() {
+                            cfg.hotkey = trimmed.to_owned();
+                        }
+                        crate::tray::reload_hotkey(trimmed);
+                    }
+                    let count = state.index.read().map(|i| i.len()).unwrap_or(0);
+                    RpcResponse::Ok {
+                        indexed_count: count,
+                    }
+                }
                 RpcRequest::Status => {
                     let count = state.index.read().map(|i| i.len()).unwrap_or(0);
                     RpcResponse::Ok {
