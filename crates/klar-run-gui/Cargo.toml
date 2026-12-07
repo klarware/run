@@ -1,0 +1,12 @@
+[package]
+name = "klar-run-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform wgpu iced Spotlight-style launcher GUI for Klar Run"
+
+[dependencies]
+klar-run-core.workspace = true
+iced.workspace = true
+rfd.workspace = true
+tokio.workspace = true
