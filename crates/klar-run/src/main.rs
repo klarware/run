@@ -37,6 +37,10 @@ struct Cli {
     #[arg(long)]
     daemon: bool,
 
+    /// Do not auto-start the background daemon when opening the popup
+    #[arg(long)]
+    no_daemon: bool,
+
     /// Disable diagnostic file logging
     #[arg(long, global = true)]
     no_log: bool,
@@ -113,6 +117,9 @@ fn main() -> ExitCode {
         Some(Sub::ListDirs) => run_list_dirs(),
         Some(Sub::Autostart { mode }) => run_autostart(mode.as_deref()),
         None => {
+            if !cli.no_daemon {
+                ensure_daemon_background();
+            }
             let cfg = GuiConfig {
                 initial_query: cli.query,
             };
@@ -124,6 +131,34 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn ensure_daemon_background() {
+    std::thread::spawn(|| {
+        if call_daemon(RpcRequest::Status).is_ok() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+        if let Err(e) = cmd.spawn() {
+            diag::error(&format!("failed to auto-start daemon: {e}"));
+        } else {
+            diag::info("auto-started background daemon");
+        }
+    });
 }
 
 fn run_query(text: &str, limit: usize) -> ExitCode {

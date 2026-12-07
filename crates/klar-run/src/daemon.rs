@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use klar_run_core::{
     DaemonEndpoint, FrecencyStore, RpcEnvelope, RpcRequest, RpcResponse, RunConfig, SearchIndex,
-    diag,
+    call_daemon, diag,
 };
 
 struct DaemonState {
@@ -42,7 +42,55 @@ fn spawn_popup_process() {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: Handle was returned by CreateMutexW and owned exclusively by this guard.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::PCWSTR;
+
+    let name: Vec<u16> = "Local\\KlarRunDaemonSingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Standard Win32 named mutex for single-instance daemon enforcement.
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+        if GetLastError() == Err(ERROR_ALREADY_EXISTS.into()) {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
 pub fn run_daemon() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let _instance_guard = match acquire_single_instance() {
+        Some(g) => g,
+        None => {
+            diag::info("daemon already running (single-instance mutex)");
+            return Ok(());
+        }
+    };
+
+    if call_daemon(RpcRequest::Status).is_ok() {
+        diag::info("daemon already running (RPC status ok)");
+        return Ok(());
+    }
+
     let cfg_path = RunConfig::default_config_path();
     let idx_path = SearchIndex::default_cache_path();
     let frec_path = FrecencyStore::default_path();
